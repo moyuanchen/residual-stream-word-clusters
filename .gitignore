@@ -1,8 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
-.venv_python_path
-# regenerable: checkpoints, token caches, logs (rebuilt by train.py)
-artifacts/
-# figures ARE committed (they're the point); corpus IS committed (clone-and-go)
 .DS_Store
+# models/ keeps the committed weights (model.pt) + tokenizer.json, but not:
+models/*.log
+models/.tokens_*.npy
