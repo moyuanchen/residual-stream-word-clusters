@@ -59,15 +59,24 @@ The embedding is a single point per word; only the residual stream carries the
 context that tells these apart.
 
 **`plots/context_shift_mind.png`** — the same idea as a trajectory, which makes
-the embedding-vs-residual point literal. Every occurrence of "mind" starts as the
-**identical** token-embedding vector (mean pairwise cosine **1.000** — it's a
-lookup, it can't see context). As that vector flows down the residual stream it
-*diverges* by context (cosine falls to ~**0.57** by `resid_3`) and simultaneously
-*organizes by sense* (silhouette rises from ~**0.05** to ~**0.31**). The bottom
-row is a t-SNE per layer: one tight blob at the embedding, fanning out and
-splitting into the two senses with depth — the legend names each colour by the
-words it tends to follow ("my / his / of **mind**", the noun, vs "never / not
-**mind**", the idiom). That fanning-out **is** "the context shifting the vector."
+the embedding-vs-residual point literal *and* testable. Every occurrence of
+"mind" starts as the **identical** token-embedding vector (mean pairwise cosine
+**1.000** — it's a lookup, it can't see context). To check that the residual
+stream encodes *grammatical role*, each occurrence is **pre-labelled noun or
+verb by a transparent rule** — the word it follows ("my / his / the / of mind" →
+noun; "never / not / do … mind" → verb) — *not* by clustering the vectors
+themselves, so the test isn't circular. Then:
+
+- the occurrences **diverge** (cosine falls 1.000 → ~**0.60** by the final layer), and
+- the pre-labelled noun vs verb roles **separate only with depth**: silhouette is
+  ~**0.00** at the embedding and `resid_0` (the two roles sit on top of each
+  other), then jumps to ~**0.26** at `resid_1` and ~**0.38** by `resid_2`.
+
+The bottom row is a t-SNE per layer coloured by that pre-label: noun (blue) and
+verb (red) are intermixed at the embedding and pull apart as you go deeper. That
+emergence-with-depth **is** "the context shifting the vector." (It also answers a
+fair objection: "your mind" is labelled *noun*, like "my/his mind", and lands
+with them — the split is grammatical role, not first-vs-second person.)
 
 ## Run it
 

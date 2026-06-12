@@ -251,45 +251,76 @@ def figure_context(model, tok, text, device, show=("mind", "present"), layer="fi
 # ---------------------------------------------------------------------------- #
 # how context shifts a single word's vector as it flows down the layers        #
 # ---------------------------------------------------------------------------- #
+# Pre-label each occurrence by the word it follows -- a transparent rule, NOT
+# k-means. We then watch, empirically, whether the residual stream pulls the two
+# grammatical roles apart and at what depth.
+NOUN_PREV = {"my", "his", "her", "your", "our", "their", "its", "mine", "thy",
+             "the", "a", "an", "of", "own"}                # "(det/poss/of) mind"
+VERB_PREV = {"never", "not", "do", "did", "does", "don", "didn", "doesn",
+             "would", "wouldn", "should", "shouldn", "shall", "will", "won",
+             "can", "could", "must", "cannot", "please"}   # "do not mind", "never mind"
+ROLE_COLOR = {"noun": "#1f77b4", "verb": "#d62728", "other": "#cccccc"}
+
+
+def _role_of(prev: str, surface: str) -> str:
+    if prev in NOUN_PREV:
+        return "noun"
+    if prev in VERB_PREV:
+        return "verb"
+    if surface[:4] == "Mind":          # sentence/quote-initial imperative: "Mind you"
+        return "verb"
+    return "other"
+
+
 def figure_context_shift(model, tok, text, device, word="mind", max_occ=300):
     """One word starts as a SINGLE embedding vector (cosine 1.0 across every
     occurrence) and fans out by context as it flows down the residual stream.
-    Top: how alike the occurrences stay (mean pairwise cosine, falling) and how
-    much they organize by sense (silhouette, rising). Bottom: a t-SNE per layer,
-    coloured by the sense the deepest layer settles on."""
+
+    Each occurrence is PRE-LABELLED noun/verb from the word it follows (a rule,
+    not k-means). Top: how alike all occurrences stay (mean pairwise cosine) and
+    how well the residual separates the *pre-labelled* noun vs verb roles
+    (silhouette). Bottom: a t-SNE per layer coloured by that pre-label, so you
+    can see where -- if anywhere -- the roles pull apart."""
     block = model.cfg.block_size
     ids, spans = tok.encode_with_spans(text)
     ids = np.asarray(ids, dtype=np.int64)
     n_win = len(ids) // block
+    # Only the canonical " mind" token: capitalised "Mind" is a *different* token,
+    # so mixing it in would let the roles differ at the embedding for a lexical
+    # reason. Restricting here makes "starts as ONE vector" literally true.
+    canon = tok.encode(" " + word)
 
     by_win, seen = defaultdict(list), 0
     for piece, start, end in spans:
-        if piece.strip().lower() != word:
+        if piece.strip().lower() != word or ids[start:end].tolist() != canon:
             continue
         ge = end - 1
         k = ge // block
         if k >= n_win or start < k * block or (ge - k * block) < 24 or seen >= max_occ:
             continue
         seen += 1
-        by_win[k].append((ge - k * block, ge))
+        by_win[k].append((ge - k * block, ge, piece.strip()))   # keep surface case
 
     layer_keys = ["embed"] + [f"resid_{i}" for i in range(model.cfg.n_layer)] + ["final"]
     vecs = {lk: [] for lk in layer_keys}
-    prevs = []                                   # the word each occurrence follows
-    word_len = len(tok.encode(" " + word))       # how many tokens "<sp>mind" is
+    roles, examples = [], []
+    word_len = len(tok.encode(" " + word))
     for b0 in range(0, len(sorted(by_win)), 128):
         ws = sorted(by_win)[b0:b0 + 128]
         xb = torch.from_numpy(np.stack([ids[k * block:(k + 1) * block] for k in ws])).to(device)
         hs = {lk: v.float().cpu().numpy() for lk, v in model.hidden_states(xb).items()}
         for row, k in enumerate(ws):
-            for local, ge in by_win[k]:
+            for local, ge, surface in by_win[k]:
                 for lk in layer_keys:
                     vecs[lk].append(hs[lk][row, local])
-                w_start = ge - word_len + 1       # first token of the word itself
+                w_start = ge - word_len + 1
                 before = tok.decode(ids[max(0, w_start - 5):w_start].tolist()).split()
-                prevs.append(before[-1].strip(".,;:!?\"'()-—“”‘’").lower() if before else "")
+                prev = before[-1].strip(".,;:!?\"'()-—“”‘’").lower() if before else ""
+                roles.append(_role_of(prev, surface))
+                examples.append(" ".join(tok.decode(ids[max(0, w_start - 6):ge + 2].tolist()).split()))
     vecs = {lk: np.array(v) for lk, v in vecs.items()}
-    n = len(prevs)
+    roles = np.array(roles)
+    n = len(roles)
     if n < 30:
         print(f"[shift] only {n} occurrences of '{word}', skipping")
         return
@@ -302,75 +333,75 @@ def figure_context_shift(model, tok, text, device, word="mind", max_occ=300):
         iu = np.triu_indices(len(Xn), 1)
         return float(S[iu].mean())
 
-    sense = KMeans(2, n_init=10, random_state=0).fit(norm(vecs["final"])).labels_
+    nv = np.isin(roles, ["noun", "verb"])      # silhouette uses only confident labels
+    def role_sil(Xn):
+        if nv.sum() < 3 or len(set(roles[nv])) < 2:
+            return np.nan
+        return silhouette_score(Xn[nv], roles[nv], metric="cosine")
 
-    # x axis: the token embedding (literally one vector) then every layer
+    # report the labelling itself so it can be audited
+    print(f"\n=== context shift for '{word}' ({n} occurrences) ===")
+    print("  rule-based labels:", dict(Counter(roles.tolist())))
+    for r in ("noun", "verb"):
+        for e in [examples[i] for i in range(n) if roles[i] == r][:3]:
+            print(f"    [{r}] …{e}")
+
     xlabels = ["token"] + layer_keys
-    cos_curve = [1.0]                       # the token embedding is identical -> cosine 1.0
-    sil_curve = [np.nan]
+    cos_curve, sil_curve = [1.0], [np.nan]     # token embedding is literally one vector
     for lk in layer_keys:
         Xn = norm(vecs[lk])
         cos_curve.append(mean_pair_cos(Xn))
-        sil_curve.append(silhouette_score(Xn, sense, metric="cosine"))
-
-    print(f"\n=== how context shifts '{word}' ({n} occurrences) ===")
-    for lbl, c, s in zip(["token", *layer_keys], cos_curve, sil_curve):
-        ss = "  n/a " if np.isnan(s) else f"{s:+.3f}"
-        print(f"  {lbl:>8}: mean pairwise cos {c:.3f}   sense silhouette {ss}")
+        sil_curve.append(role_sil(Xn))
+    print("  noun-vs-verb separation (silhouette) by layer:")
+    for lbl, s in zip(["token", *layer_keys], sil_curve):
+        print(f"    {lbl:>8}: {'  n/a ' if np.isnan(s) else f'{s:+.3f}'}")
 
     K = len(layer_keys)
     fig = plt.figure(figsize=(4.4 * K, 13))
-    gs = fig.add_gridspec(2, K, height_ratios=[0.85, 1.5], top=0.9, bottom=0.13,
+    gs = fig.add_gridspec(2, K, height_ratios=[0.85, 1.5], top=0.9, bottom=0.14,
                           hspace=0.3, wspace=0.06)
 
-    # --- top: divergence curves ---
+    # --- top: divergence + role-separation curves ---
     axl = fig.add_subplot(gs[0, :])
     xs = list(range(len(xlabels)))
-    l1, = axl.plot(xs, cos_curve, "o-", color="#d62728", lw=3.5, ms=12,
-                   label="how alike the occurrences are (mean pairwise cosine)")
-    axl.set_ylabel("cosine", fontsize=TITLE_FS, color="#d62728")
-    axl.tick_params(axis="y", labelsize=LABEL_FS, colors="#d62728")
+    l1, = axl.plot(xs, cos_curve, "o-", color="#7f7f7f", lw=3.5, ms=12,
+                   label="how alike ALL occurrences are (mean pairwise cosine)")
+    axl.set_ylabel("cosine", fontsize=TITLE_FS, color="#7f7f7f")
+    axl.tick_params(axis="y", labelsize=LABEL_FS, colors="#7f7f7f")
     axl.set_xticks(xs)
     axl.set_xticklabels(xlabels, fontsize=LABEL_FS)
     axr = axl.twinx()
-    l2, = axr.plot(xs, sil_curve, "s--", color="#1f77b4", lw=3.5, ms=12,
-                   label="how much they split by sense (silhouette)")
-    axr.set_ylabel("silhouette", fontsize=TITLE_FS, color="#1f77b4")
-    axr.tick_params(axis="y", labelsize=LABEL_FS, colors="#1f77b4")
+    l2, = axr.plot(xs, sil_curve, "s--", color="#2ca02c", lw=3.5, ms=12,
+                   label="noun-vs-verb separation (silhouette of the pre-labels)")
+    axr.set_ylabel("noun/verb silhouette", fontsize=TITLE_FS, color="#2ca02c")
+    axr.tick_params(axis="y", labelsize=LABEL_FS, colors="#2ca02c")
     axl.legend(handles=[l1, l2], loc="center left", fontsize=LABEL_FS, framealpha=0.9)
-    axl.set_title(f"'{word}' is ONE vector at the embedding (cosine 1.0) and diverges by "
-                  f"context with depth", fontsize=TITLE_FS)
+    axl.set_title(f"'{word}' is ONE vector at the embedding and separates into noun vs "
+                  f"verb only with depth", fontsize=TITLE_FS)
 
-    # --- bottom: a t-SNE per layer ---
+    # --- bottom: a t-SNE per layer, coloured by the pre-label ---
+    rank = {"other": 0, "noun": 1, "verb": 2}
+    order = np.argsort([rank[r] for r in roles])        # draw grey 'other' behind
+    point_c = np.array([ROLE_COLOR[r] for r in roles])
     for j, lk in enumerate(layer_keys):
         ax = fig.add_subplot(gs[1, j])
         Xn = norm(vecs[lk])
         Z = TSNE(n_components=2, metric="cosine", init="random",
                  perplexity=min(30, max(5, n // 5)), random_state=0,
                  learning_rate="auto").fit_transform(Xn)
-        ax.scatter(Z[:, 0], Z[:, 1], s=48, c=sense, cmap="coolwarm", vmin=0, vmax=1,
+        ax.scatter(Z[order, 0], Z[order, 1], s=48, c=point_c[order],
                    alpha=0.85, edgecolors="white", linewidths=0.4)
         ax.set_title(f"{lk}\ncos {cos_curve[j + 1]:.2f}", fontsize=TITLE_FS)
         ax.set_xticks([]); ax.set_yticks([])
 
-    # one legend for the whole figure: what the two colours mean, read off each
-    # cluster's most common preceding words (so the legend is data-driven).
-    def cluster_label(c):
-        # the most frequent preceding words that lean strongly to this cluster
-        # (>=60%), skipping fragments -- so each colour reads as a clear sense.
-        here = Counter(p for i, p in enumerate(prevs) if sense[i] == c and p)
-        total = Counter(p for p in prevs if p)
-        cand = [w for w in here
-                if total[w] >= 4 and len(w) >= 2 and w.isalpha() and here[w] / total[w] >= 0.6]
-        cand.sort(key=lambda w: -here[w])
-        return f"“… {' / '.join(cand[:3])} {word}”"
-    cmap = plt.cm.coolwarm
-    h_red = mlines.Line2D([], [], marker="o", linestyle="None", markersize=18, color=cmap(1.0))
-    h_blue = mlines.Line2D([], [], marker="o", linestyle="None", markersize=18, color=cmap(0.0))
-    fig.legend([h_red, h_blue], [cluster_label(1), cluster_label(0)],
-               loc="lower center", ncol=2, fontsize=LABEL_FS + 2, frameon=True,
-               title=f"the two senses k-means splits “{word}” into "
-                     f"(labelled by the word it follows)", title_fontsize=LABEL_FS)
+    handles = [mlines.Line2D([], [], marker="o", linestyle="None", markersize=18,
+                             color=ROLE_COLOR[r]) for r in ("noun", "verb", "other")]
+    labels = [f"noun  (after my / his / the / of …)   n={int((roles == 'noun').sum())}",
+              f"verb  (after never / not / do … or “Mind!”)   n={int((roles == 'verb').sum())}",
+              f"other / ambiguous   n={int((roles == 'other').sum())}"]
+    fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=LABEL_FS + 1, frameon=True,
+               title=f"each “{word}” pre-labelled by the word it follows (a rule, not k-means)",
+               title_fontsize=LABEL_FS)
     fig.suptitle(f"How context shifts the vector for '{word}': "
                  f"embedding (context-free) → residual stream (contextual)",
                  fontsize=SUPTITLE_FS)
