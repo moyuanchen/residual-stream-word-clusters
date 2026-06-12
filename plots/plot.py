@@ -67,8 +67,9 @@ COLORS = {"family": "#d62728", "body": "#1f77b4", "emotion": "#2ca02c",
 WORD2CAT = {w.lower(): c for c, ws in CATEGORIES.items() for w in ws}
 DISPLAY = {w.lower(): w for ws in CATEGORIES.values() for w in ws}
 
-LABEL_FS = 14   # the friend said the labels were too small -- make them big
-TITLE_FS = 17
+LABEL_FS = 18   # the friend said the labels were too small -- make them big
+TITLE_FS = 22
+SUPTITLE_FS = 27
 
 
 def load_model(device):
@@ -172,14 +173,14 @@ def figure_categories(model, tok, words, reps, embed):
     s_res = category_silhouette(words, reps[best])
     print(f"[clusters] silhouette  embedding={s_emb:+.3f}   residual({best})={s_res:+.3f}")
 
-    fig, axes = plt.subplots(1, 2, figsize=(26, 12))
+    fig, axes = plt.subplots(1, 2, figsize=(32, 17))
     scatter_categories(axes[0], words, embed,
                        f"Static embedding table   (silhouette {s_emb:+.2f})")
     scatter_categories(axes[1], words, reps[best],
                        f"Residual stream @ {best}   (silhouette {s_res:+.2f})")
-    axes[1].legend(loc="best", fontsize=15, markerscale=1.6, framealpha=0.9)
+    axes[1].legend(loc="best", fontsize=25, markerscale=1.6, framealpha=0.9)
     fig.suptitle("Word clusters by semantic category — embedding table vs residual stream",
-                 fontsize=21)
+                 fontsize=SUPTITLE_FS)
     fig.tight_layout()
     p = OUT / "clusters_embedding_vs_residual.png"
     fig.savefig(p, dpi=130); plt.close(fig)
@@ -221,7 +222,7 @@ def figure_context(model, tok, text, device, show=("mind", "present"), layer="fi
                 snips[key].append(" ".join(tok.decode(ids[max(0, ge - 9):ge + 2].tolist()).split()))
 
     show = [w for w in show if len(vecs[w]) >= 30]
-    fig, axes = plt.subplots(1, len(show), figsize=(13 * len(show), 11))
+    fig, axes = plt.subplots(1, len(show), figsize=(14 * len(show), 12))
     if len(show) == 1:
         axes = [axes]
     for ax, w in zip(axes, show):
@@ -239,10 +240,122 @@ def figure_context(model, tok, text, device, show=("mind", "present"), layer="fi
         ax.set_title(f"'{w}' — {len(X)} occurrences, residual @ {layer}", fontsize=TITLE_FS)
         ax.set_xticks([]); ax.set_yticks([])
     fig.suptitle("One word, many residual vectors: context splits a single embedding point",
-                 fontsize=21)
+                 fontsize=SUPTITLE_FS)
     fig.tight_layout()
     p = OUT / "context_per_occurrence.png"
     fig.savefig(p, dpi=130); plt.close(fig)
+    print(f"[fig] {p}")
+
+
+# ---------------------------------------------------------------------------- #
+# how context shifts a single word's vector as it flows down the layers        #
+# ---------------------------------------------------------------------------- #
+def figure_context_shift(model, tok, text, device, word="mind", max_occ=300):
+    """One word starts as a SINGLE embedding vector (cosine 1.0 across every
+    occurrence) and fans out by context as it flows down the residual stream.
+    Top: how alike the occurrences stay (mean pairwise cosine, falling) and how
+    much they organize by sense (silhouette, rising). Bottom: a t-SNE per layer,
+    coloured by the sense the deepest layer settles on."""
+    block = model.cfg.block_size
+    ids, spans = tok.encode_with_spans(text)
+    ids = np.asarray(ids, dtype=np.int64)
+    n_win = len(ids) // block
+
+    by_win, seen = defaultdict(list), 0
+    for piece, start, end in spans:
+        if piece.strip().lower() != word:
+            continue
+        ge = end - 1
+        k = ge // block
+        if k >= n_win or start < k * block or (ge - k * block) < 24 or seen >= max_occ:
+            continue
+        seen += 1
+        by_win[k].append((ge - k * block, ge))
+
+    layer_keys = ["embed"] + [f"resid_{i}" for i in range(model.cfg.n_layer)] + ["final"]
+    vecs = {lk: [] for lk in layer_keys}
+    snips = []
+    for b0 in range(0, len(sorted(by_win)), 128):
+        ws = sorted(by_win)[b0:b0 + 128]
+        xb = torch.from_numpy(np.stack([ids[k * block:(k + 1) * block] for k in ws])).to(device)
+        hs = {lk: v.float().cpu().numpy() for lk, v in model.hidden_states(xb).items()}
+        for row, k in enumerate(ws):
+            for local, ge in by_win[k]:
+                for lk in layer_keys:
+                    vecs[lk].append(hs[lk][row, local])
+                snips.append(" ".join(tok.decode(ids[max(0, ge - 9):ge + 2].tolist()).split()))
+    vecs = {lk: np.array(v) for lk, v in vecs.items()}
+    n = len(snips)
+    if n < 30:
+        print(f"[shift] only {n} occurrences of '{word}', skipping")
+        return
+
+    def norm(X):
+        return X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-8)
+
+    def mean_pair_cos(Xn):
+        S = Xn @ Xn.T
+        iu = np.triu_indices(len(Xn), 1)
+        return float(S[iu].mean())
+
+    sense = KMeans(2, n_init=10, random_state=0).fit(norm(vecs["final"])).labels_
+
+    # x axis: the token embedding (literally one vector) then every layer
+    xlabels = ["token"] + layer_keys
+    cos_curve = [1.0]                       # the token embedding is identical -> cosine 1.0
+    sil_curve = [np.nan]
+    for lk in layer_keys:
+        Xn = norm(vecs[lk])
+        cos_curve.append(mean_pair_cos(Xn))
+        sil_curve.append(silhouette_score(Xn, sense, metric="cosine"))
+
+    print(f"\n=== how context shifts '{word}' ({n} occurrences) ===")
+    for lbl, c, s in zip(["token", *layer_keys], cos_curve, sil_curve):
+        ss = "  n/a " if np.isnan(s) else f"{s:+.3f}"
+        print(f"  {lbl:>8}: mean pairwise cos {c:.3f}   sense silhouette {ss}")
+
+    K = len(layer_keys)
+    fig = plt.figure(figsize=(4.4 * K, 13))
+    gs = fig.add_gridspec(2, K, height_ratios=[0.85, 1.5], hspace=0.28, wspace=0.06)
+
+    # --- top: divergence curves ---
+    axl = fig.add_subplot(gs[0, :])
+    xs = list(range(len(xlabels)))
+    l1, = axl.plot(xs, cos_curve, "o-", color="#d62728", lw=3.5, ms=12,
+                   label="how alike the occurrences are (mean pairwise cosine)")
+    axl.set_ylabel("cosine", fontsize=TITLE_FS, color="#d62728")
+    axl.tick_params(axis="y", labelsize=LABEL_FS, colors="#d62728")
+    axl.set_xticks(xs)
+    axl.set_xticklabels(xlabels, fontsize=LABEL_FS)
+    axr = axl.twinx()
+    l2, = axr.plot(xs, sil_curve, "s--", color="#1f77b4", lw=3.5, ms=12,
+                   label="how much they split by sense (silhouette)")
+    axr.set_ylabel("silhouette", fontsize=TITLE_FS, color="#1f77b4")
+    axr.tick_params(axis="y", labelsize=LABEL_FS, colors="#1f77b4")
+    axl.legend(handles=[l1, l2], loc="center left", fontsize=LABEL_FS, framealpha=0.9)
+    axl.set_title(f"'{word}' is ONE vector at the embedding (cosine 1.0) and diverges by "
+                  f"context with depth", fontsize=TITLE_FS)
+
+    # --- bottom: a t-SNE per layer ---
+    for j, lk in enumerate(layer_keys):
+        ax = fig.add_subplot(gs[1, j])
+        Xn = norm(vecs[lk])
+        Z = TSNE(n_components=2, metric="cosine", init="random",
+                 perplexity=min(30, max(5, n // 5)), random_state=0,
+                 learning_rate="auto").fit_transform(Xn)
+        ax.scatter(Z[:, 0], Z[:, 1], s=48, c=sense, cmap="coolwarm",
+                   alpha=0.8, edgecolors="white", linewidths=0.4)
+        ax.set_title(f"{lk}\ncos {cos_curve[j + 1]:.2f}", fontsize=TITLE_FS)
+        ax.set_xticks([]); ax.set_yticks([])
+        if lk == layer_keys[-1]:
+            for i in range(0, n, max(1, n // 9)):
+                ax.annotate("…" + snips[i][-24:], (Z[i, 0], Z[i, 1]),
+                            fontsize=LABEL_FS - 4, alpha=0.9)
+    fig.suptitle(f"How context shifts the vector for '{word}': "
+                 f"embedding (context-free) → residual stream (contextual)",
+                 fontsize=SUPTITLE_FS)
+    p = OUT / f"context_shift_{word}.png"
+    fig.savefig(p, dpi=130, bbox_inches="tight"); plt.close(fig)
     print(f"[fig] {p}")
 
 
@@ -255,6 +368,7 @@ def main():
     embed = static_embeddings(model, tok, words, device)
     figure_categories(model, tok, words, reps, embed)
     figure_context(model, tok, text, device)
+    figure_context_shift(model, tok, text, device, word="mind")
     print("\n[done] plots written to plots/")
 
 

@@ -34,7 +34,7 @@ logits = lm_head(norm(x))
   computes. Its extra trick over the embedding is **context**: the same word gets
   a *different* vector at every occurrence.
 
-## What the two plots show
+## What the plots show
 
 **`plots/clusters_embedding_vs_residual.png`** — six hand-picked semantic
 categories that actually occur in 1800s prose (family, body, emotion, titles,
@@ -57,6 +57,16 @@ of its residual vectors. They separate by sense/role:
 
 The embedding is a single point per word; only the residual stream carries the
 context that tells these apart.
+
+**`plots/context_shift_mind.png`** — the same idea as a trajectory, which makes
+the embedding-vs-residual point literal. Every occurrence of "mind" starts as the
+**identical** token-embedding vector (mean pairwise cosine **1.000** — it's a
+lookup, it can't see context). As that vector flows down the residual stream it
+*diverges* by context (cosine falls to ~**0.57** by `resid_3`) and simultaneously
+*organizes by sense* (silhouette rises from ~**0.05** to ~**0.31**). The bottom
+row is a t-SNE per layer: one tight blob at the embedding, fanning out and
+splitting red/blue by sense with depth. That fanning-out **is** "the context
+shifting the vector."
 
 ## Run it
 
