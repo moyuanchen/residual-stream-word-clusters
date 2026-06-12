@@ -65,8 +65,9 @@ lookup, it can't see context). As that vector flows down the residual stream it
 *diverges* by context (cosine falls to ~**0.57** by `resid_3`) and simultaneously
 *organizes by sense* (silhouette rises from ~**0.05** to ~**0.31**). The bottom
 row is a t-SNE per layer: one tight blob at the embedding, fanning out and
-splitting red/blue by sense with depth. That fanning-out **is** "the context
-shifting the vector."
+splitting into the two senses with depth — the legend names each colour by the
+words it tends to follow ("my / his / of **mind**", the noun, vs "never / not
+**mind**", the idiom). That fanning-out **is** "the context shifting the vector."
 
 ## Run it
 

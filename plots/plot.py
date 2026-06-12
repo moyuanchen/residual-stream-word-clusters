@@ -30,6 +30,7 @@ import torch
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.lines as mlines
 from sklearn.cluster import KMeans
 from sklearn.manifold import TSNE
 from sklearn.metrics import silhouette_score
@@ -274,7 +275,8 @@ def figure_context_shift(model, tok, text, device, word="mind", max_occ=300):
 
     layer_keys = ["embed"] + [f"resid_{i}" for i in range(model.cfg.n_layer)] + ["final"]
     vecs = {lk: [] for lk in layer_keys}
-    snips = []
+    prevs = []                                   # the word each occurrence follows
+    word_len = len(tok.encode(" " + word))       # how many tokens "<sp>mind" is
     for b0 in range(0, len(sorted(by_win)), 128):
         ws = sorted(by_win)[b0:b0 + 128]
         xb = torch.from_numpy(np.stack([ids[k * block:(k + 1) * block] for k in ws])).to(device)
@@ -283,9 +285,11 @@ def figure_context_shift(model, tok, text, device, word="mind", max_occ=300):
             for local, ge in by_win[k]:
                 for lk in layer_keys:
                     vecs[lk].append(hs[lk][row, local])
-                snips.append(" ".join(tok.decode(ids[max(0, ge - 9):ge + 2].tolist()).split()))
+                w_start = ge - word_len + 1       # first token of the word itself
+                before = tok.decode(ids[max(0, w_start - 5):w_start].tolist()).split()
+                prevs.append(before[-1].strip(".,;:!?\"'()-—“”‘’").lower() if before else "")
     vecs = {lk: np.array(v) for lk, v in vecs.items()}
-    n = len(snips)
+    n = len(prevs)
     if n < 30:
         print(f"[shift] only {n} occurrences of '{word}', skipping")
         return
@@ -316,7 +320,8 @@ def figure_context_shift(model, tok, text, device, word="mind", max_occ=300):
 
     K = len(layer_keys)
     fig = plt.figure(figsize=(4.4 * K, 13))
-    gs = fig.add_gridspec(2, K, height_ratios=[0.85, 1.5], hspace=0.28, wspace=0.06)
+    gs = fig.add_gridspec(2, K, height_ratios=[0.85, 1.5], top=0.9, bottom=0.13,
+                          hspace=0.3, wspace=0.06)
 
     # --- top: divergence curves ---
     axl = fig.add_subplot(gs[0, :])
@@ -343,14 +348,29 @@ def figure_context_shift(model, tok, text, device, word="mind", max_occ=300):
         Z = TSNE(n_components=2, metric="cosine", init="random",
                  perplexity=min(30, max(5, n // 5)), random_state=0,
                  learning_rate="auto").fit_transform(Xn)
-        ax.scatter(Z[:, 0], Z[:, 1], s=48, c=sense, cmap="coolwarm",
-                   alpha=0.8, edgecolors="white", linewidths=0.4)
+        ax.scatter(Z[:, 0], Z[:, 1], s=48, c=sense, cmap="coolwarm", vmin=0, vmax=1,
+                   alpha=0.85, edgecolors="white", linewidths=0.4)
         ax.set_title(f"{lk}\ncos {cos_curve[j + 1]:.2f}", fontsize=TITLE_FS)
         ax.set_xticks([]); ax.set_yticks([])
-        if lk == layer_keys[-1]:
-            for i in range(0, n, max(1, n // 9)):
-                ax.annotate("…" + snips[i][-24:], (Z[i, 0], Z[i, 1]),
-                            fontsize=LABEL_FS - 4, alpha=0.9)
+
+    # one legend for the whole figure: what the two colours mean, read off each
+    # cluster's most common preceding words (so the legend is data-driven).
+    def cluster_label(c):
+        # the most frequent preceding words that lean strongly to this cluster
+        # (>=60%), skipping fragments -- so each colour reads as a clear sense.
+        here = Counter(p for i, p in enumerate(prevs) if sense[i] == c and p)
+        total = Counter(p for p in prevs if p)
+        cand = [w for w in here
+                if total[w] >= 4 and len(w) >= 2 and w.isalpha() and here[w] / total[w] >= 0.6]
+        cand.sort(key=lambda w: -here[w])
+        return f"“… {' / '.join(cand[:3])} {word}”"
+    cmap = plt.cm.coolwarm
+    h_red = mlines.Line2D([], [], marker="o", linestyle="None", markersize=18, color=cmap(1.0))
+    h_blue = mlines.Line2D([], [], marker="o", linestyle="None", markersize=18, color=cmap(0.0))
+    fig.legend([h_red, h_blue], [cluster_label(1), cluster_label(0)],
+               loc="lower center", ncol=2, fontsize=LABEL_FS + 2, frameon=True,
+               title=f"the two senses k-means splits “{word}” into "
+                     f"(labelled by the word it follows)", title_fontsize=LABEL_FS)
     fig.suptitle(f"How context shifts the vector for '{word}': "
                  f"embedding (context-free) → residual stream (contextual)",
                  fontsize=SUPTITLE_FS)
